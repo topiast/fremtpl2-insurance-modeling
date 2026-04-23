@@ -6,6 +6,7 @@
 #     "pandas",
 #     "scikit-learn",
 #     "seaborn",
+#     "xgboost",
 # ]
 # requires-python = ">=3.10"
 # ///
@@ -57,7 +58,7 @@ def _(mo):
     | Target | Meaning | Formula |
     |---|---|---|
     | `Frequency` | Claims per year of exposure | `ClaimNb / Exposure` |
-    | `Severity` | Average euro cost per claim | `ClaimAmountTotal / ClaimNb` |
+    | `PaidSeverity` | Average euro cost per positive paid claim | `ClaimAmountTotal / ClaimCountFromSev` |
     | `PurePremium` | Expected loss per year | `ClaimAmountTotal / Exposure` |
 
     ## Why do EDA before modeling?
@@ -142,9 +143,11 @@ def _(mo):
        count of claim rows, and average amount per policy.
     4. **Left-join severity onto frequency.** Policies with no claims will get `NaN` on
        the severity side - we fill those with `0`.
-    5. **Build the three pricing targets** (`Frequency`, `Severity`, `PurePremium`) plus
-       a binary `HasClaim` flag and a diagnostic `ClaimCountMatch` that tells us whether
-       the claim count from the two tables agrees for each policy.
+    5. **Build the three pricing targets** (`Frequency`, `PaidSeverity`,
+       `PurePremium`) plus two binary flags: `HasClaim` for "any counted claim event"
+       and `HasPositiveClaimAmount` for "any positive paid loss in the severity
+       snapshot". We also keep a diagnostic `ClaimCountMatch` telling us whether the
+       claim count from the two tables agrees for each policy.
     6. **Derive a consistent claim count** (`ClaimNb_consistent`) that applies the
        scikit-learn convention of setting `ClaimNb = 0` whenever `ClaimAmountTotal = 0`.
        It's stored next to the raw `ClaimNb` so downstream modeling can choose either
@@ -188,11 +191,9 @@ def _(freq_raw, np, pd, sev_raw):
     df["AvgClaimAmountFromSev"] = df["AvgClaimAmountFromSev"].fillna(0.0)
 
     exposure_safe = df["Exposure"].replace(0, np.nan)
-    claim_nb_safe = df["ClaimNb"].clip(lower=1)
+    paid_claim_count_safe = df["ClaimCountFromSev"].replace(0, np.nan)
 
     df["Frequency"] = df["ClaimNb"] / exposure_safe
-    df["Severity"] = df["ClaimAmountTotal"] / claim_nb_safe
-    df["PurePremium"] = df["ClaimAmountTotal"] / exposure_safe
     df["HasClaim"] = (df["ClaimNb"] > 0).astype(int)
     df["ClaimCountMatch"] = df["ClaimNb"] == df["ClaimCountFromSev"]
 
@@ -201,6 +202,14 @@ def _(freq_raw, np, pd, sev_raw):
     # can choose either convention. See "Data limitations and assumptions" section.
     df["ClaimNb_consistent"] = df["ClaimNb"].where(df["ClaimAmountTotal"] > 0, 0)
     df["HasClaim_consistent"] = (df["ClaimNb_consistent"] > 0).astype(int)
+    df["Frequency_consistent"] = df["ClaimNb_consistent"] / exposure_safe
+
+    # PaidSeverity is only meaningful on policies with a positive paid amount. We keep
+    # zeros outside that subset so the merged table stays rectangular, but all later
+    # summaries and models filter on HasPositiveClaimAmount explicitly.
+    df["PaidSeverity"] = (df["ClaimAmountTotal"] / paid_claim_count_safe).fillna(0.0)
+    df["PurePremium"] = df["ClaimAmountTotal"] / exposure_safe
+    df["HasPositiveClaimAmount"] = (df["ClaimAmountTotal"] > 0).astype(int)
 
     feature_cols = [
         "IDpol",
@@ -217,12 +226,15 @@ def _(freq_raw, np, pd, sev_raw):
     ]
     target_cols = [
         "ClaimNb",
+        "ClaimCountFromSev",
         "ClaimNb_consistent",
         "ClaimAmountTotal",
         "Frequency",
-        "Severity",
+        "Frequency_consistent",
+        "PaidSeverity",
         "PurePremium",
         "HasClaim",
+        "HasPositiveClaimAmount",
         "HasClaim_consistent",
     ]
 
@@ -296,6 +308,7 @@ def _(df, freq, pd, sev):
                 ),
             ),
             ("Share of policies with claims", df["HasClaim"].mean()),
+            ("Share of policies with positive paid loss", df["HasPositiveClaimAmount"].mean()),
             ("Average exposure", df["Exposure"].mean()),
         ],
         columns=["Metric", "Value"],
@@ -338,12 +351,14 @@ def _(mo):
     The take-away is not "the data is broken" but "pick a consistency convention and
     document it". A standard recipe that matches the literature:
 
-    - **Frequency model:** use `ClaimNb` as-is - it is the authoritative event count.
-      Fit Poisson (or negative binomial) with `log(Exposure)` as an offset.
+    - **Frequency signal:** use `ClaimNb` as-is - it is the authoritative event count.
+      Even if you annualise it for EDA, keep exposure front-and-center when fitting
+      the final model.
     - **Severity model:** restrict to policies with `ClaimAmountTotal > 0` (matches
-      the scikit-learn example). This avoids conditioning on "claims" whose booked
-      cost at the snapshot is zero.
-    - **Pure-premium model:** either (a) fit a Tweedie GLM/GBM directly on the raw
+      the scikit-learn example), and use `ClaimCountFromSev` rather than `ClaimNb` as
+      the paid-claim denominator. This avoids conditioning on counted events whose
+      booked cost at the snapshot is zero.
+    - **Pure-premium model:** either (a) fit a Tweedie model directly on the raw
       joined `PurePremium`, accepting the zero-cost claims as legitimate zeros at the
       valuation date; or (b) apply the scikit-learn consistency rule - set
       `ClaimNb := 0` whenever `ClaimAmountTotal = 0` - and model from there. Document
@@ -451,14 +466,14 @@ def _(mo):
       want target/ordinal encoding rather than blind one-hot for tree models that care
       about cardinality.
     - **`Density`** is a heavily-skewed integer ranging up to 27,000 inhabitants/km²
-      (Paris-scale). We'll need a `log` transform to make it play nicely with linear /
-      GLM models.
+      (Paris-scale). We'll want a `log` transform so the model sees this on a more
+      stable scale.
     """)
     return
 
 
 @app.cell
-def _(df):
+def _(df, np):
     insurance_numeric_features = [
         "Exposure",
         "VehPower",
@@ -498,7 +513,7 @@ def _(merge_preview, mo):
 @app.cell
 def _(mo):
     mo.md("""
-    ## 2. Target analysis
+    ## Step 6 - Target analysis
 
     ### What we're doing
 
@@ -521,23 +536,25 @@ def _(mo):
 def _(df, mo, pd, sev):
     _target_summary = pd.DataFrame(
         [
-            ("Policies with no claims", (df["ClaimNb"] == 0).mean()),
-            ("Policies with at least one claim", df["HasClaim"].mean()),
+            ("Policies with no counted claims", (df["ClaimNb"] == 0).mean()),
+            ("Policies with at least one counted claim", df["HasClaim"].mean()),
+            ("Policies with positive paid loss", df["HasPositiveClaimAmount"].mean()),
             ("Policies with zero pure premium", (df["PurePremium"] == 0).mean()),
             ("Average claim count per policy", df["ClaimNb"].mean()),
-            ("Average frequency (ClaimNb / Exposure)", df["Frequency"].mean()),
+            ("Portfolio claim frequency (ClaimNb / Exposure)", df["ClaimNb"].sum() / df["Exposure"].sum()),
             (
-                "Average policy severity for claim policies",
-                df.loc[df["HasClaim"] == 1, "Severity"].mean(),
+                "Average policy paid severity for positive-loss policies",
+                df.loc[df["HasPositiveClaimAmount"] == 1, "PaidSeverity"].mean(),
             ),
             ("Average claim-level severity", sev["ClaimAmount"].mean()),
-            ("Average pure premium", df["PurePremium"].mean()),
+            ("Exposure-weighted mean pure premium", df["ClaimAmountTotal"].sum() / df["Exposure"].sum()),
+            ("Unweighted mean pure premium", df["PurePremium"].mean()),
             ("Median pure premium", df["PurePremium"].median()),
             ("95th percentile pure premium", df["PurePremium"].quantile(0.95)),
         ],
         columns=["Target metric", "Value"],
     )
-    mo.vstack([mo.md("### 2a - Headline target summary"), _target_summary])
+    mo.vstack([mo.md("### 6a - Headline target summary"), _target_summary])
     return
 
 
@@ -546,24 +563,27 @@ def _(mo):
     mo.md("""
     ### Findings - headline targets
 
-    - **95% of policies have zero claims.** Any classifier or frequency model needs to
-      handle this severe imbalance (Poisson or Tweedie regression, class weighting, or
-      focal-style losses for classifiers and use `StratifiedKFold`).
-    - **96.3% of policies have zero `PurePremium`.** This is *higher* than the 95%
-      no-claim share because of the ~27% severity-missing claim policies we found
-      earlier - they also get `PurePremium = 0`.
-    - **Average policy severity (~€2,200)** is far above **median pure premium (€0)**
-      and even above the 95th percentile. That's the heavy tail talking.
+    - **5.0% of policies have at least one counted claim event, but only 3.68% have a
+      positive paid loss.** Those are different targets and should stay separate in
+      both EDA and modeling.
+    - **96.3% of policies have zero `PurePremium`.** That lines up with the positive-loss
+      rate, not the counted-claim rate: counted-but-unpaid claims still land at
+      `PurePremium = 0` in this valuation snapshot.
+    - **Portfolio frequency is ~0.101 claims per exposure-year**, whereas the simple
+      mean of policy-level `ClaimNb / Exposure` is much larger because short exposures
+      annualise noisily. Use exposure-weighted rates for descriptive summaries.
+    - **Average paid severity (~€2,250)** is far above **median pure premium (€0)** and
+      even above the 95th percentile. That's the heavy tail talking.
     - **`ClaimAmount` mean (~€2,280) vs. median (€1,172)** - the mean is ~2× the
       median, another classic heavy-tail signal.
 
     ### How to use this
-    - For frequency: fit a Poisson or negative-binomial GLM with `log(Exposure)` as the
-      offset. Don't fit on raw counts without the offset.
-    - For severity: fit **only on the claim policies** (`HasClaim == 1`), and use a
-      Gamma or Log-normal response to accommodate the skew.
-    - For pure premium: Tweedie regression is the natural choice because it can model
-      a mass at zero plus a continuous positive tail in one go.
+    - For frequency: don't compare raw counts across policies without respecting
+      exposure.
+    - For severity: stay on the positive-loss subset and use `ClaimCountFromSev` as the
+      paid-claim denominator.
+    - For pure premium: a Tweedie objective is a good match because it can model a mass
+      at zero plus a continuous positive tail in one go.
     """)
     return
 
@@ -571,7 +591,7 @@ def _(mo):
 @app.cell
 def _(mo):
     mo.md("""
-    ### 2b - Quantiles of the *positive* part of each target
+    ### 6b - Quantiles of the *positive* part of each target
 
     The mean is dominated by a few huge claims, so mean-based summaries can be
     misleading. Here we filter each target to positive values only and print the
@@ -589,7 +609,7 @@ def _(df, mo, pd, sev):
             "Frequency>0": df.loc[df["Frequency"] > 0, "Frequency"]
             .quantile([0.10, 0.25, 0.50, 0.75, 0.90, 0.95, 0.99])
             .values,
-            "PolicySeverity>0": df.loc[df["Severity"] > 0, "Severity"]
+            "PaidSeverity>0": df.loc[df["HasPositiveClaimAmount"] == 1, "PaidSeverity"]
             .quantile([0.10, 0.25, 0.50, 0.75, 0.90, 0.95, 0.99])
             .values,
             "PurePremium>0": df.loc[df["PurePremium"] > 0, "PurePremium"]
@@ -611,8 +631,8 @@ def _(mo):
     **Finding:** between the 99th percentile and the maximum, `ClaimAmount` jumps from
     ~€17k to several *million* euros (at max) - the maximum is orders of magnitude larger than the
     bulk. This is why raw MSE on euro scale is a poor loss here: it will fixate on a
-    handful of extreme claims. Prefer either a log-scale loss, a Tweedie/Gamma
-    likelihood, or top-claim capping.
+    handful of extreme claims. Prefer either a robust loss, a Tweedie-style objective,
+    or top-claim capping.
     """)
     return
 
@@ -620,7 +640,7 @@ def _(mo):
 @app.cell
 def _(mo):
     mo.md("""
-    ### 2c - Most common claim amounts
+    ### 6c - Most common claim amounts
 
     If a handful of values dominate the claim amounts, it usually means the insurer
     books certain kinds of payouts at a standardised price (think: windscreen
@@ -651,10 +671,10 @@ def _(mo, sev):
 def _(mo):
     mo.md("""
     **Finding:** a few values (€1,204, €1,128.12, €1,172) each appear thousands of
-    times - these look like **standardised payouts**, not organic claim amounts. About
-    **40%** of all severity rows sit on just these three lump sums. A pure parametric
-    severity model will miss those point masses; a tree / GBM or a mixture model
-    handles them more gracefully.
+    times - these look like **standardised payouts**, not organic claim amounts.
+    Roughly **37%** of all severity rows sit on just these three lump sums. A pure
+    parametric severity model will miss those point masses; a tree / GBM or a mixture
+    model handles them more gracefully.
     """)
     return
 
@@ -662,7 +682,7 @@ def _(mo):
 @app.cell
 def _(mo):
     mo.md("""
-    ### 2d - How skewed is claim incidence?
+    ### 6d - How skewed is claim incidence?
 
     Two bar charts side by side:
 
@@ -722,10 +742,10 @@ def _(df, pd, plt, sns):
 @app.cell
 def _(mo):
     mo.md("""
-    **Finding:** ~95% of policies cluster at "0 claims", ~4.7% have exactly 1, and
-    multi-claim policies are rare (<0.3%). For modeling, a **two-stage approach** is
-    natural: (1) classify whether any claim occurs, then (2) model claim size given
-    that a claim occurred. A Tweedie GLM/GBM can also model both stages jointly.
+    **Finding:** ~95% of policies cluster at "0 counted claims", ~4.7% have exactly 1,
+    and multi-claim policies are rare (<0.3%). For modeling, this is one more reason
+    to keep the target definition explicit and to use a loss that tolerates many zeros
+    rather than pretending the response is approximately Gaussian.
     """)
     return
 
@@ -733,7 +753,7 @@ def _(mo):
 @app.cell
 def _(mo):
     mo.md("""
-    ### 2e - Empirical CDFs of the positive targets (log scale)
+    ### 6e - Empirical CDFs of the positive targets (log scale)
 
     For each target, we plot the empirical CDF of its non-zero values on a log x-axis.
     An ECDF directly answers "what fraction of claim policies have a target value
@@ -742,7 +762,7 @@ def _(mo):
     1. **Positive frequency** - distribution of `ClaimNb / Exposure` for policies that
        had claims.
     2. **Claim-level severity** - distribution of individual claim amounts.
-    3. **Policy-level severity** - average claim amount per *policy* (aggregated).
+    3. **Policy-level paid severity** - average paid amount per *positive-loss policy*.
     4. **Positive pure premium** - total losses per exposure year, for policies with
        claims.
     """)
@@ -773,11 +793,11 @@ def _(df, plt, sev, sns):
     _axes[0, 1].set_title("Claim-level severity ECDF")
     _axes[0, 1].set_xlabel("ClaimAmount (log scale)")
 
-    _policy_severity = df.loc[df["HasClaim"] == 1, "Severity"].dropna()
+    _policy_severity = df.loc[df["HasPositiveClaimAmount"] == 1, "PaidSeverity"].dropna()
     sns.ecdfplot(_policy_severity, ax=_axes[1, 0], color="#72B7B2")
     _axes[1, 0].set_xscale("log")
-    _axes[1, 0].set_title("Policy-level severity ECDF")
-    _axes[1, 0].set_xlabel("Severity (log scale)")
+    _axes[1, 0].set_title("Policy-level paid severity ECDF")
+    _axes[1, 0].set_xlabel("PaidSeverity (log scale)")
 
     _positive_pure_premium = df.loc[df["PurePremium"] > 0, "PurePremium"].dropna()
     sns.ecdfplot(_positive_pure_premium, ax=_axes[1, 1], color="#B279A2")
@@ -809,7 +829,7 @@ def _(mo):
     - **Claim amounts** span seven orders of magnitude, from a few euros to millions.
       The largest single claim is ~€4M - a single bodily-injury case can swing
       portfolio pure-premium estimates by itself.
-    - **Policy severity** shows two visible "bumps" around €1,100–1,200, matching the
+    - **Paid severity** shows two visible "bumps" around €1,100–1,200, matching the
       standardised lump-sums we identified earlier.
     - **Pure premium** is the hardest target - zero-inflated and heavy-tailed at once.
       Tweedie loss is built exactly for this shape.
@@ -826,7 +846,7 @@ def _(mo):
 @app.cell
 def _(mo):
     mo.md("""
-    ## 3. Numerical features - distributions
+    ## Step 7 - Numerical features - distributions
 
     ### What we're doing
 
@@ -876,7 +896,8 @@ def _(mo):
 
     - **`Density` is the most skewed** (skew ≈ 4.65): it ranges from 1 to 27,000 with a
       median of 393. This is population density per km², so rural vs. Paris differs by
-      4+ orders of magnitude. **Apply `log1p`** before using it in linear models.
+      4+ orders of magnitude. **Apply `log1p`** before fitting so the feature sits on
+      a more stable scale.
     - **`BonusMalus` is bimodal-ish** (skew ≈ 1.73): 56.7% of policies sit at the floor
       of **50** (best bonus), and a tiny fraction (~1.2%) are above 100 (malus, i.e.
       surcharge). Treat this as an ordinal *and* consider a "is-at-floor" indicator.
@@ -887,7 +908,8 @@ def _(mo):
       more years to accumulate bonus.
 
     ### How to use this
-    - Log-transform `Density` (always) and `BonusMalus` (often helpful for linear models).
+    - Log-transform `Density` (always) and consider a transformed `BonusMalus` if the
+      raw scale is too sharp.
     - Don't blindly remove "outliers" detected by IQR - `BonusMalus > 100` flags the
       **riskiest** drivers, which is exactly where the signal lives.
     """)
@@ -897,7 +919,7 @@ def _(mo):
 @app.cell
 def _(mo):
     mo.md("""
-    ### 3a - Histograms
+    ### 7a - Histograms
 
     We look at the raw shape of each numeric feature. For features with more than 20
     unique values we crop the x-axis to the 1–99% range so a few extreme points don't
@@ -937,7 +959,7 @@ def _(mo):
 @app.cell
 def _(mo):
     mo.md("""
-    ### 3b - Boxplots (outliers view)
+    ### 7b - Boxplots (outliers view)
 
     Histograms are good for shape; boxplots are good for seeing *extreme points*
     clearly. Use this as a visual check for implausible values (e.g. vehicle age of
@@ -962,11 +984,11 @@ def _(df, insurance_numeric_features, plt, sns):
 @app.cell
 def _(mo):
     mo.md("""
-    **Finding:** `VehAge` and `DrivAge` both have points at **100**, which almost
-    certainly means "unknown, coded as 100". Consider either capping these at a
-    plausible ceiling (e.g. `VehAge` at 30, `DrivAge` at 90) or adding an
-    "is_cap_value" indicator. `BonusMalus` has many points above its box - those are
-    the high-risk malus drivers, not data errors.
+    **Finding:** `DrivAge = 100` appears in only **3** policies and `VehAge = 100` in
+    only **25**. Those values are rare enough to treat cautiously rather than
+    literally; they may be sentinel / top-coded values rather than genuine ages of
+    100. An indicator feature is safer than hard deletion. `BonusMalus` has many
+    points above its box - those are the high-risk malus drivers, not data errors.
     """)
     return
 
@@ -974,7 +996,7 @@ def _(mo):
 @app.cell
 def _(mo):
     mo.md("""
-    ### 3c - Exposure-aware target behaviour per feature bin
+    ### 7c - Exposure-aware target behaviour per feature bin
 
     ### What we're doing
 
@@ -983,7 +1005,7 @@ def _(mo):
 
     - **exposure** - total years on risk in that bin (the weight),
     - **frequency** - `total_claims / exposure` (claims per exposure year),
-    - **severity** - `total_claim_amount / total_claims`,
+    - **paid severity** - `total_claim_amount / total_paid_claims`,
     - **pure_premium** - `total_claim_amount / exposure`.
 
     This is the single most important view of the dataset: it tells us whether a
@@ -998,7 +1020,13 @@ def _(mo):
 def _(df, np, numeric_target_features, pd):
     _numeric_bin_frames = []
     for _feature_name in numeric_target_features:
-        _selected_cols = [_feature_name, "Exposure", "ClaimNb", "ClaimAmountTotal"]
+        _selected_cols = [
+            _feature_name,
+            "Exposure",
+            "ClaimNb",
+            "ClaimCountFromSev",
+            "ClaimAmountTotal",
+        ]
         _working = df[_selected_cols].dropna().copy()
         if _feature_name == "VehPower":
             _working["feature_bin"] = (
@@ -1024,12 +1052,13 @@ def _(df, np, numeric_target_features, pd):
                 policy_count=("Exposure", "size"),
                 exposure=("Exposure", "sum"),
                 total_claims=("ClaimNb", "sum"),
+                total_paid_claims=("ClaimCountFromSev", "sum"),
                 total_claim_amount=("ClaimAmountTotal", "sum"),
             )
             .reset_index()
         )
         _summary["frequency"] = _summary["total_claims"] / _summary["exposure"].replace(0, np.nan)
-        _summary["severity"] = _summary["total_claim_amount"] / _summary["total_claims"].replace(0, np.nan)
+        _summary["severity"] = _summary["total_claim_amount"] / _summary["total_paid_claims"].replace(0, np.nan)
         _summary["pure_premium"] = _summary["total_claim_amount"] / _summary["exposure"].replace(0, np.nan)
         _summary["feature_bin"] = _summary["feature_bin"].astype(str)
         _summary.insert(0, "feature", _feature_name)
@@ -1082,14 +1111,14 @@ def _(mo):
 @app.cell
 def _(mo):
     mo.md("""
-    ### 3d - Visualising the per-bin target behaviour
+    ### 7d - Visualising the per-bin target behaviour
 
     Same numbers as the table above, rendered as four columns per feature:
 
     1. **Exposure volume** - to see where the data mass is. A spike in pure premium in
        a tiny bin is far less trustworthy than a steady signal in a big bin.
     2. **Frequency** - claim rate per exposure year.
-    3. **Severity** - average euro loss per claim.
+    3. **Paid severity** - average euro loss per positive paid claim.
     4. **Pure premium** - frequency × severity, the expected yearly loss.
 
     Always read these charts *together*: a bin with high severity but tiny exposure
@@ -1131,7 +1160,7 @@ def _(numeric_bin_summary_all, numeric_target_features, plt, sns):
 @app.cell
 def _(mo):
     mo.md("""
-    ## 4. Categorical features
+    ## Step 8 - Categorical features
 
     ### What we're doing
 
@@ -1187,7 +1216,7 @@ def _(mo):
 @app.cell
 def _(mo):
     mo.md("""
-    ### 4a - Exposure-aware target per categorical level
+    ### 8a - Exposure-aware target per categorical level
 
     Same weighted aggregation as for numeric features, but now grouped by each
     category's level. All levels are shown. Features with a natural order (`Area`
@@ -1209,6 +1238,7 @@ def _(df, insurance_categorical_features, np, pd):
                 policy_count=("IDpol", "count"),
                 exposure=("Exposure", "sum"),
                 total_claims=("ClaimNb", "sum"),
+                total_paid_claims=("ClaimCountFromSev", "sum"),
                 total_claim_amount=("ClaimAmountTotal", "sum"),
             )
             .reset_index()
@@ -1216,7 +1246,7 @@ def _(df, insurance_categorical_features, np, pd):
         )
         _summary["exposure_share"] = _summary["exposure"] / _summary["exposure"].sum()
         _summary["frequency"] = _summary["total_claims"] / _summary["exposure"].replace(0, np.nan)
-        _summary["severity"] = _summary["total_claim_amount"] / _summary["total_claims"].replace(0, np.nan)
+        _summary["severity"] = _summary["total_claim_amount"] / _summary["total_paid_claims"].replace(0, np.nan)
         _summary["pure_premium"] = _summary["total_claim_amount"] / _summary["exposure"].replace(0, np.nan)
         if _feature_name in _ordered_levels:
             _order = _ordered_levels[_feature_name]
@@ -1262,7 +1292,8 @@ def _(mo):
       `VehGas` is (1.1× range on both frequency and pure premium).
 
     ### How to use this
-    - Treat `Area` as **ordinal** (map A=0…F=5) so linear models get a monotone effect.
+    - Treat `Area` as **ordinal** (map A=0…F=5) so the model can preserve the monotone
+      urban-density signal.
     - **Target-encode** `Region` (and optionally `VehBrand`) with a credibility
       adjustment (e.g. empirical Bayes smoothing toward the portfolio mean) so rare
       levels don't overfit.
@@ -1273,7 +1304,7 @@ def _(mo):
 @app.cell
 def _(mo):
     mo.md("""
-    ### 4b - Visualising categorical effects
+    ### 8b - Visualising categorical effects
 
     For each categorical feature we plot exposure, frequency, severity, and pure
     premium per level. Look for **wide spread in frequency** across levels - that's
@@ -1330,7 +1361,7 @@ def _(mo):
 @app.cell
 def _(mo):
     mo.md("""
-    ## 5. Feature-to-target relationship ranking
+    ## Step 9 - Feature-to-target relationship ranking
 
     ### What we're doing
 
@@ -1406,11 +1437,11 @@ def _(mo):
     4. **`VehPower`** and **`Density`** - weaker signals.
 
     ### How to use this
-    - Start baseline models with `BonusMalus` + `DrivAge` + `Area`; that handful of
-      features usually reaches most of the achievable lift.
+    - Make sure `BonusMalus`, `DrivAge`, and `Area` are in the model; that handful of
+      features usually carries most of the lift.
     - The ranking is on *univariate* signal. Interactions (`DrivAge × BonusMalus`,
-      `Area × Density`) may still be important - GBMs find these automatically;
-      GLMs need explicit interaction terms.
+      `Area × Density`) may still be important - tree models can absorb these
+      automatically.
     """)
     return
 
@@ -1418,7 +1449,7 @@ def _(mo):
 @app.cell
 def _(mo):
     mo.md("""
-    ## 6. Linear correlation heatmap
+    ## Step 10 - Linear correlation heatmap
 
     ### What we're doing
 
@@ -1432,8 +1463,8 @@ def _(mo):
        correlations with them are tiny even for the strongest features - **don't use
        this heatmap to rank feature importance**. Use the per-bin view above instead.
 
-    The heatmap is still useful for catching **feature–feature** collinearity, which
-    matters for linear GLMs.
+    The heatmap is still useful for catching **feature–feature** collinearity, even
+    though the final model is nonlinear.
     """)
     return
 
@@ -1448,7 +1479,7 @@ def _(df, plt, sns):
         "Density",
         "ClaimNb",
         "Frequency",
-        "Severity",
+        "PaidSeverity",
         "PurePremium",
     ]
     _corr = df[_corr_columns].corr(numeric_only=True)
@@ -1476,10 +1507,10 @@ def _(mo):
 
     - **`BonusMalus` ↔ `DrivAge`: ρ ≈ −0.48.** Older drivers tend to have had more
       years to earn bonus - this is the one meaningful collinearity in the feature
-      block. For a linear GLM, be aware that the coefficients on these two features
-      will partially cancel; for a tree-based model this doesn't matter.
-    - **`Severity` ↔ `PurePremium`: ρ ≈ 0.69.** Expected, since `PurePremium` = freq
-      × severity and severity dominates in high-loss policies.
+      block. For the tree model this is not a problem, but it is still useful context
+      when interpreting importance.
+    - **`PaidSeverity` ↔ `PurePremium`: ρ ≈ 0.69.** Expected, since high-loss policies
+      combine positive paid amounts with high annualised loss.
     - All feature-to-target Pearson correlations are **near zero**. Again, this is a
       property of zero-inflation on per-policy targets, not a statement about
       feature usefulness. Read the exposure-weighted per-bin charts for that.
@@ -1490,7 +1521,7 @@ def _(mo):
 @app.cell
 def _(mo):
     mo.md("""
-    ## 7. Data limitations and assumptions
+    ## Step 11 - Data limitations and assumptions
 
     Before the concluding take-aways, here is a single, self-contained section
     stating what we know about the data's limits and the conventions we adopt.
@@ -1521,31 +1552,32 @@ def _(mo):
 
     ### Conventions adopted in this notebook
 
-    - **`ClaimNb`** - kept as the authoritative frequency target. Use with Poisson
-      (or negative binomial) regression and `log(Exposure)` as an offset.
+    - **`ClaimNb`** - kept as the authoritative frequency target. Even when the final
+      model is trained on pure premium, this remains the right count field for
+      frequency-aware diagnostics.
     - **`ClaimNb_consistent`** - derived column: zero whenever `ClaimAmountTotal = 0`.
       Matches the scikit-learn convention. Use this when the downstream model needs
-      frequency and severity to tell the same story (e.g. Tweedie pure-premium
-      modeling, or classification aligned with positive payouts).
-    - **Severity** - when modeling severity on its own, restrict to policies with
-      `ClaimAmountTotal > 0`.
-    - **Pure premium** - two defensible options: (a) Tweedie on the raw joined
+      frequency and severity to tell the same story when you want the count target to
+      align with positive payouts.
+    - **`PaidSeverity`** - defined as `ClaimAmountTotal / ClaimCountFromSev`, and only
+      interpreted on policies with `ClaimAmountTotal > 0`.
+    - **Pure premium** - two defensible options: (a) fit the raw joined
       `PurePremium`, treating zero-cost claims as legitimate zeros at the valuation
       date; or (b) apply the consistency rule first and then model. Pick one and
       state which.
 
     ### Other limitations worth disclosing
 
-    - `VehAge` and `DrivAge` each contain values at **100**, which are almost
-      certainly "unknown, coded as 100" rather than genuine centenarian drivers or
-      vehicles. Consider capping or adding an indicator.
+    - `DrivAge = 100` appears in only **3** policies and `VehAge = 100` in **25**.
+      Those values are rare enough to treat as suspicious / possibly top-coded rather
+      than literal. An indicator is safer than dropping the rows.
     - A handful of euro amounts (€1,204, €1,128.12, €1,172) appear thousands of
-      times each and together account for **~40% of all severity rows**. These are
+      times each and together account for **~37% of all severity rows**. These are
       standardised / conventional payouts and will not look smooth under a
       parametric severity distribution.
     - Policies with `Exposure` very close to zero inflate the raw `Frequency` target
-      (annualisation blow-up). Consider a minimum exposure threshold or working in
-      raw counts with an offset rather than in annualised rates.
+      (annualisation blow-up). Consider a minimum exposure threshold or working more
+      with counts than annualised rates in diagnostics.
     """)
     return
 
@@ -1555,22 +1587,24 @@ def _(mo):
     mo.md("""
     ## Overall takeaways for modeling
 
-    1. **Use exposure everywhere.** `log(Exposure)` as an offset for frequency
-       models, `Exposure` as a sample weight for severity / pure-premium models.
-    2. **Expect extreme skew.** Use Poisson (frequency), Gamma / Log-normal
-       (severity), or Tweedie (pure premium) likelihoods instead of Gaussian MSE.
+    1. **Use exposure everywhere.** Whether you're looking at frequency, severity, or
+       pure premium, keep exposure in the metric and in the training weights.
+    2. **Expect extreme skew.** Use an objective that tolerates many zeros and a long
+       right tail instead of plain Gaussian MSE.
     3. **Pick a count / amount consistency rule upfront.** The two source tables
        come from different accounting views (see Section 7). For frequency, use
-       `ClaimNb` as-is; for severity, filter to positive amounts; for pure premium,
-       either Tweedie on the raw joined target or the `ClaimNb_consistent`
-       convention - document which.
-    4. **Start with the strongest signals.** `BonusMalus` + `DrivAge` + `Area` give a
-       solid baseline. Add `Region` via target-encoding with smoothing.
-    5. **Cap implausible values.** `VehAge` and `DrivAge` both have `= 100` codes
-       that probably mean "unknown".
+       `ClaimNb` as-is; for severity, use `ClaimCountFromSev` on the positive-loss
+       subset; for pure premium, either train on the raw joined target or use the
+       `ClaimNb_consistent` convention - document which.
+    4. **Let the tree model absorb the nonlinear structure.** `BonusMalus`, `DrivAge`,
+       `Area`, `Density`, and the geographic fields carry the main signal and justify
+       a nonlinear learner.
+    5. **Treat the `= 100` age values as suspicious, not as established missing codes.**
+       They are very rare (3 driver ages, 25 vehicle ages), so an indicator is safer
+       than a strong recode.
     6. **Mind the standardised payouts.** Several euro amounts (€1,204, €1,128.12,
-       €1,172) appear thousands of times - these are lump-sum buckets. Smooth
-       parametric severity models will miss them; GBMs tolerate them better.
+       €1,172) appear thousands of times and together make up ~37% of claim rows.
+       Smooth parametric severity models will miss them; GBMs tolerate them better.
     """)
     return
 
@@ -1578,36 +1612,24 @@ def _(mo):
 @app.cell
 def _(mo):
     mo.md("""
-    ## 8. XGBoost pure premium model
+    ## Step 12 - XGBoost pure premium model
 
     ### What we're doing
 
-    We build a single model to predict **`PurePremium`** - the expected euro loss per year
-    of exposure. This is the quantity an insurer needs to set a risk-adequate premium.
+    We fit a single XGBoost model to predict **`PurePremium`** - expected euro loss per
+    year of exposure. The target is still **zero-inflated and heavy-tailed**, but the
+    EDA showed clear nonlinear effects (`DrivAge`), geographic interactions
+    (`Area` / `Density` / `Region`), and discrete payout spikes that a simple linear
+    model would smooth away.
 
-    ### Why Tweedie XGBoost?
+    ### Shared evaluation protocol
 
-    `PurePremium` is **zero-inflated and heavy-tailed**:
-    - ~96% of policies have `PurePremium = 0` (no claim in the observation window).
-    - The non-zero tail spans three orders of magnitude (€1 → €millions).
-
-    The **Tweedie distribution** (variance power 1 < p < 2) is the natural statistical family
-    for this data. It places a point mass at zero and a Gamma-like continuous tail above zero -
-    exactly what a compound Poisson-Gamma pure premium looks like. Setting p = 1.5 sits midway
-    between Poisson (p = 1) and Gamma (p = 2). XGBoost's `reg:tweedie` objective optimises the
-    Tweedie log-likelihood, which is far better suited than plain MSE for this distribution.
-
-    ### Why exposure-weighted training?
-
-    A policy observed for 3 months is less informative than one observed for a full year. We pass
-    `Exposure` as a **sample weight** so longer-observed policies get more influence during training.
-
-    ### Why stratified CV?
-
-    With ~96% zeros, a random fold split could produce a fold with very few claims, giving noisy
-    metrics. **5-fold stratified CV on `HasClaim`** keeps the ~4% claim rate constant across all
-    folds. We also collect **out-of-fold (OOF) predictions**: each policy is scored exactly once
-    by a model that never saw it during training - these OOF predictions are used for the lift chart.
+    The model is evaluated on **all policies** using 5-fold stratified CV, with
+    `HasPositiveClaimAmount` used only as the **stratifier** so the ~3.68% paid-loss
+    rate stays stable across folds. This is important: Tweedie training keeps the zero
+    outcomes. We report out-of-fold (OOF) Tweedie deviance, RMSE, MAE, and portfolio
+    calibration ratio (`predicted / actual` total loss), always weighted by
+    `Exposure`.
     """)
     return
 
@@ -1640,14 +1662,15 @@ def _():
 @app.cell
 def _(mo):
     mo.md("""
-    ### Feature preparation
+    ### Shared feature preparation
 
-    Based on the EDA findings, we apply the following transformations before fitting:
+    The modeling frame below feeds the XGBoost pipeline. Based on the EDA findings, we
+    apply the following transformations before fitting:
 
     | Feature | Treatment | Reason |
     |---|---|---|
     | `BonusMalus` | as-is | strongest signal; already on a sensible numeric scale |
-    | `DrivAge`, `VehAge` | keep + binary indicator | value 100 almost certainly means "unknown"; we keep the raw value and add `DrivAge_is_unknown` / `VehAge_is_unknown` flags so the model can learn both effects separately |
+    | `DrivAge`, `VehAge` | keep + binary indicator | value 100 is suspiciously rare (3 driver ages, 25 vehicle ages), so we keep the raw value and add `DrivAge_is_unknown` / `VehAge_is_unknown` flags instead of hard-coding a stronger assumption |
     | `VehPower` | as-is | integer; tree model handles natively |
     | `Density` | log₁₊(x) | skewness 4.65, range 1–27,000; log tames the scale |
     | `Area` | ordinal A=0…F=5 | urban-density category with a monotone frequency signal - preserve the order |
@@ -1655,18 +1678,30 @@ def _(mo):
     | `Region` | target encoding (smoothed) | 22 levels with real frequency variation; smoothing prevents rare-level overfit |
     | `VehBrand` | target encoding (smoothed) | 11 levels; B12 noticeably higher risk than B1/B2 |
 
-    `TargetEncoder` is fitted on the training fold only inside each CV split - no leakage.
+    `TargetEncoder` is fitted on the training fold only inside each CV split, so there
+    is no leakage.
     """)
     return
 
 
 @app.cell
-def _(df):
+def _(df, np):
     _base_cols = [
         "BonusMalus", "DrivAge", "VehAge", "VehPower",
         "Density", "Area", "VehGas", "Region", "VehBrand",
     ]
-    _md = df[_base_cols + ["PurePremium", "Exposure", "HasClaim"]].copy()
+    _md = df[
+        _base_cols
+        + [
+            "PurePremium",
+            "Exposure",
+            "HasClaim",
+            "HasPositiveClaimAmount",
+            "ClaimNb_consistent",
+            "ClaimCountFromSev",
+            "PaidSeverity",
+        ]
+    ].copy()
     _md["DrivAge_is_unknown"] = (_md["DrivAge"] == 100).astype(int)
     _md["VehAge_is_unknown"]  = (_md["VehAge"]  == 100).astype(int)
     _md = _md.reset_index(drop=True)
@@ -1675,13 +1710,74 @@ def _(df):
     X = _md[_feature_cols]
     y = _md["PurePremium"]
     w = _md["Exposure"]
-    strat = _md["HasClaim"]
-    return X, strat, w, y
+    strat = _md["HasPositiveClaimAmount"]
+    has_claim = _md["HasClaim"]
+    return X, has_claim, strat, w, y
 
+
+@app.cell
+def _(StratifiedKFold, X, strat):
+    cv_splits = list(
+        StratifiedKFold(n_splits=5, shuffle=True, random_state=42).split(X, strat)
+    )
+    return (cv_splits,)
 
 @app.cell
 def _(mo):
     mo.md("""
+    ### Why XGBoost?
+
+    `PurePremium` is still **zero-inflated and heavy-tailed**, but the EDA also showed
+    nonlinear effects (`DrivAge`), geographic interactions (`Area` / `Density` /
+    `Region`), and discrete payout spikes that a purely linear model would smooth
+    away.
+    """)
+    return
+
+
+@app.cell
+def _(xgb):
+    import subprocess
+
+    _build_info = xgb.build_info()
+    _cuda_flag = str(_build_info.get("USE_CUDA", "")).upper()
+    _xgb_has_cuda = _cuda_flag not in {"", "0", "OFF", "FALSE", "NONE"}
+
+    try:
+        _nvidia_smi = subprocess.run(
+            ["nvidia-smi", "-L"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        _gpu_visible = (
+            _nvidia_smi.returncode == 0 and bool(_nvidia_smi.stdout.strip())
+        )
+    except Exception:
+        _gpu_visible = False
+
+    xgb_device = "cuda" if (_xgb_has_cuda and _gpu_visible) else "cpu"
+    if xgb_device == "cuda":
+        xgb_device_note = (
+            "XGBoost was built with CUDA support and `nvidia-smi` found a visible GPU, "
+            "so training will use `cuda`."
+        )
+    elif _xgb_has_cuda:
+        xgb_device_note = (
+            "XGBoost has CUDA support, but no visible GPU was detected, so training will "
+            "fall back to `cpu`."
+        )
+    else:
+        xgb_device_note = (
+            "This XGBoost build does not expose CUDA support, so training will use `cpu`."
+        )
+    return xgb_device, xgb_device_note
+
+
+@app.cell
+def _(mo, xgb_device, xgb_device_note):
+    mo.md(f"""
     ### Model pipeline
 
     The sklearn `Pipeline` chains preprocessing and XGBoost so that `TargetEncoder` is
@@ -1689,14 +1785,16 @@ def _(mo):
 
     | XGBoost parameter | Value | Reason |
     |---|---|---|
-    | `objective` | `reg:tweedie` | Tweedie log-likelihood for compound Poisson-Gamma |
-    | `tweedie_variance_power` | 1.5 | midpoint between Poisson (1) and Gamma (2) |
+    | `objective` | `reg:tweedie` | Tweedie loss for zero-inflated, heavy-tailed pure premium |
+    | `tweedie_variance_power` | 1.5 | middle-of-the-range variance power within the Tweedie family |
     | `min_child_weight` | 50 | minimum exposure weight per leaf - prevents splits on tiny groups |
     | `max_depth` | 5 | moderate depth; deep trees overfit the heavy tail |
     | `subsample / colsample_bytree` | 0.8 | stochastic subsampling for regularisation |
     | `n_estimators` | 1000, `learning_rate` 0.05 | upper bound; early stopping picks the actual count |
     | `early_stopping_rounds` | 50 | stop if the validation Tweedie deviance hasn't improved for 50 rounds |
-    | `device` | `cuda` | GPU training |
+    | `device` | `{xgb_device}` | checked at runtime; uses GPU when available and falls back otherwise |
+
+    {xgb_device_note}
     """)
     return
 
@@ -1709,12 +1807,20 @@ def _(
     Pipeline,
     TargetEncoder,
     np,
+    xgb_device,
     xgb,
 ):
     _preprocessor = ColumnTransformer(
         [
             ("num",  "passthrough",
-             ["BonusMalus", "DrivAge", "VehAge", "VehPower"]),
+             [
+                 "BonusMalus",
+                 "DrivAge",
+                 "VehAge",
+                 "VehPower",
+                 "DrivAge_is_unknown",
+                 "VehAge_is_unknown",
+             ]),
             ("log",  FunctionTransformer(np.log1p, feature_names_out="one-to-one"),
              ["Density"]),
             ("area", OrdinalEncoder(
@@ -1742,7 +1848,7 @@ def _(
         reg_lambda=1.0,
         early_stopping_rounds=50,
         random_state=42,
-        device="cuda",
+        device=xgb_device,
     )
     pipeline = Pipeline([("prep", _preprocessor), ("model", _xgb_reg)])
     return (pipeline,)
@@ -1750,9 +1856,9 @@ def _(
 
 @app.cell
 def _(
-    StratifiedKFold,
     X,
     clone,
+    cv_splits,
     mean_absolute_error,
     mean_squared_error,
     mean_tweedie_deviance,
@@ -1760,16 +1866,15 @@ def _(
     np,
     pd,
     pipeline,
-    strat,
     w,
     y,
 ):
-    _cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
     _cv_rows = []
     _fitted_models = []
+    _validation_indices = []
     _oof = np.zeros(len(y))
 
-    for _fold_i, (_tr_idx, _va_idx) in enumerate(_cv.split(X, strat)):
+    for _fold_i, (_tr_idx, _va_idx) in enumerate(cv_splits, start=1):
         _pipe = clone(pipeline)
         _prep  = _pipe.named_steps["prep"]
         _model = _pipe.named_steps["model"]
@@ -1791,7 +1896,7 @@ def _(
         _pred = _model.predict(_X_va_t)
         _oof[_va_idx] = _pred
         _cv_rows.append({
-            "fold": _fold_i + 1,
+            "fold": _fold_i,
             "best_iteration": _model.best_iteration,
             "tweedie_deviance": mean_tweedie_deviance(
                 y.iloc[_va_idx], _pred, power=1.5, sample_weight=w.iloc[_va_idx]
@@ -1804,17 +1909,22 @@ def _(
             ),
         })
         _fitted_models.append(_pipe)
+        _validation_indices.append(_va_idx)
 
     _cv_df = pd.DataFrame(_cv_rows)
-    _mean_row = {"fold": "mean", **_cv_df.mean(numeric_only=True).to_dict()}
+    _mean_row = {
+        "fold": "mean",
+        **_cv_df.drop(columns="fold").mean(numeric_only=True).to_dict(),
+    }
     _cv_df = pd.concat([_cv_df, pd.DataFrame([_mean_row])], ignore_index=True)
 
     fitted_models = _fitted_models
     oof_preds = _oof
     cv_results_df = _cv_df
+    validation_indices = _validation_indices
 
     mo.vstack([mo.md("### 5-fold stratified CV results"), cv_results_df])
-    return cv_results_df, fitted_models, oof_preds
+    return cv_results_df, fitted_models, oof_preds, validation_indices
 
 
 @app.cell
@@ -1822,15 +1932,15 @@ def _(mo):
     mo.md("""
     ### Feature importance
 
-    Two complementary views on which features matter, both averaged across all 5 CV folds
-    for more stable estimates:
+    Two complementary views on which features matter:
 
     - **Gain importance** (left) - how much the Tweedie loss decreases on average when
-      this feature is used in a split. Fast to compute but can be inflated for features
-      that appear in many splits even if each contributes little.
-    - **Mean |SHAP|** (right) - average absolute SHAP contribution across OOF predictions
-      from the last fold. SHAP decomposes every prediction additively, making values
-      comparable across features. More reliable than gain when features are correlated.
+      this feature is used in a split, averaged across all 5 fitted folds. Fast to
+      compute but can be inflated for features that appear in many splits even if each
+      contributes little.
+    - **Mean |SHAP|** (right) - average absolute SHAP contribution across sampled
+      validation slices from all 5 folds. This is genuinely OOF-style: every SHAP value
+      comes from a fold model applied to rows it did not train on.
 
     Where the two measures disagree, SHAP is the more trustworthy signal.
     """)
@@ -1838,27 +1948,43 @@ def _(mo):
 
 
 @app.cell
-def _(X, fitted_models, np, pd, plt, xgb):
-    _last       = fitted_models[-1]
-    _prep       = _last.named_steps["prep"]
-    _model      = _last.named_steps["model"]
-    _feat_names = [n.split("__", 1)[1] for n in _prep.get_feature_names_out()]
+def _(X, fitted_models, np, pd, plt, validation_indices, xgb):
+    _feat_names = [
+        _name.split("__", 1)[1]
+        for _name in fitted_models[0].named_steps["prep"].get_feature_names_out()
+    ]
 
-    # Average gain importance across all CV folds
+    # Average gain importance across all CV folds.
     _gain_all = np.mean(
-        [_m.named_steps["model"].feature_importances_ for _m in fitted_models], axis=0
+        [_model.named_steps["model"].feature_importances_ for _model in fitted_models],
+        axis=0,
     )
     _gain = pd.Series(_gain_all, index=_feat_names).sort_values()
 
-    # SHAP from last fold's model on 5,000 OOF-style samples
-    _X_t      = _prep.transform(X.iloc[:5000])
-    _dmat     = xgb.DMatrix(_X_t, feature_names=_feat_names)
-    _shap_raw = _model.get_booster().predict(_dmat, pred_contribs=True)
-    # Sort features by mean |SHAP| ascending so most important is at the top of the plot
-    _shap_vals   = _shap_raw[:, :-1]          # drop bias column
-    _mean_abs    = np.abs(_shap_vals).mean(axis=0)
-    _feat_order  = _mean_abs.argsort()         # ascending index
-    _n_feat      = len(_feat_names)
+    # SHAP on sampled validation slices from every fold. This keeps the analysis
+    # OOF-style instead of reusing training rows or a single fold.
+    _rng = np.random.default_rng(42)
+    _shap_blocks = []
+    _feature_blocks = []
+    for _pipe, _va_idx in zip(fitted_models, validation_indices):
+        _prep = _pipe.named_steps["prep"]
+        _model = _pipe.named_steps["model"]
+        _sample_idx = (
+            _va_idx
+            if len(_va_idx) <= 1000
+            else np.sort(_rng.choice(_va_idx, size=1000, replace=False))
+        )
+        _X_va_t = _prep.transform(X.iloc[_sample_idx])
+        _dmat = xgb.DMatrix(_X_va_t, feature_names=_feat_names)
+        _shap_raw = _model.get_booster().predict(_dmat, pred_contribs=True)
+        _shap_blocks.append(_shap_raw[:, :-1])
+        _feature_blocks.append(np.asarray(_X_va_t))
+
+    _shap_vals = np.vstack(_shap_blocks)
+    _X_t_arr = np.vstack(_feature_blocks)
+    _mean_abs = np.abs(_shap_vals).mean(axis=0)
+    _feat_order = _mean_abs.argsort()
+    _n_feat = len(_feat_names)
 
     _fig, (_ax1, _ax2) = plt.subplots(1, 2, figsize=(16, 7))
 
@@ -1867,25 +1993,29 @@ def _(X, fitted_models, np, pd, plt, xgb):
     _ax1.set_xlabel("Mean gain per split")
     _ax1.set_ylabel("")
 
-    # Beeswarm: each dot = one policy, x = SHAP value, color = (normalised) feature value
     _cmap = plt.cm.RdBu_r
-    _rng  = np.random.default_rng(42)
-    _X_t_arr = np.asarray(_X_t)
-
     for _rank, _fi in enumerate(_feat_order):
-        _sv  = _shap_vals[:, _fi]
-        _fv  = _X_t_arr[:, _fi].astype(float)
-        # Clip to 1–99th percentile before normalising to suppress outlier colour dominance
+        _sv = _shap_vals[:, _fi]
+        _fv = _X_t_arr[:, _fi].astype(float)
         _lo, _hi = np.nanpercentile(_fv, 1), np.nanpercentile(_fv, 99)
         _fv_norm = np.clip((_fv - _lo) / (_hi - _lo + 1e-9), 0, 1)
         _y = _rank + _rng.uniform(-0.35, 0.35, len(_sv))
-        _ax2.scatter(_sv, _y, c=_fv_norm, cmap=_cmap, alpha=0.35, s=4,
-                     rasterized=True, vmin=0, vmax=1)
+        _ax2.scatter(
+            _sv,
+            _y,
+            c=_fv_norm,
+            cmap=_cmap,
+            alpha=0.35,
+            s=4,
+            rasterized=True,
+            vmin=0,
+            vmax=1,
+        )
 
     _ax2.set_yticks(range(_n_feat))
-    _ax2.set_yticklabels([_feat_names[i] for i in _feat_order])
+    _ax2.set_yticklabels([_feat_names[_i] for _i in _feat_order])
     _ax2.axvline(0, color="black", lw=0.8, ls="--")
-    _ax2.set_title("SHAP beeswarm - last fold (n = 5 000)")
+    _ax2.set_title(f"SHAP beeswarm - validation sample (n = {len(_shap_vals):,})")
     _ax2.set_xlabel("SHAP value  (← lowers premium   raises premium →)")
     _ax2.set_ylabel("")
 
@@ -1897,8 +2027,10 @@ def _(X, fitted_models, np, pd, plt, xgb):
     _cb.set_label("Feature value")
 
     _fig.tight_layout()
+    shap_importance = pd.Series(_mean_abs, index=_feat_names).sort_values(ascending=False)
+    gain_importance = _gain.sort_values(ascending=False)
     _fig
-    return
+    return gain_importance, shap_importance
 
 
 @app.cell
@@ -1953,13 +2085,13 @@ def _(np, oof_preds, pd, plt, w, y):
     )
 
     # Lorenz-curve Gini over exposure
-    # Sort ascending: low-risk first → Lorenz curve bows below diagonal → use 1 - 2*trapz
+    # Sort ascending: low-risk first → Lorenz curve bows below diagonal → use 1 - 2*area
     _order    = np.argsort(oof_preds)
     _cum_loss = np.cumsum((y.values * w.values)[_order])
     _cum_loss = _cum_loss / _cum_loss[-1]
     _cum_exp  = np.cumsum(w.values[_order])
     _cum_exp  = _cum_exp / _cum_exp[-1]
-    _gini     = round(1 - 2 * float(np.trapz(_cum_loss, _cum_exp)), 4)
+    _gini     = round(1 - 2 * float(np.trapezoid(_cum_loss, _cum_exp)), 4)
 
     _bw  = 0.35
     _x   = np.arange(10)
@@ -1973,8 +2105,10 @@ def _(np, oof_preds, pd, plt, w, y):
     _ax.set_title(f"Lift chart - OOF predictions vs actuals   |   Gini = {_gini:.3f}")
     _ax.legend()
     _fig.tight_layout()
+    lift_summary_df = _summary
+    lift_gini = _gini
     _fig
-    return
+    return lift_gini, lift_summary_df
 
 
 @app.cell
@@ -1983,93 +2117,81 @@ def _(mo):
     ### Findings and interpretation
 
     #### Dataset context
-    The portfolio consists of 678,013 policies covering 358,499 exposure-years with a claim
-    rate of only 3.68%. The vast majority of policies produce zero loss, which is why the
-    unweighted median pure premium is €0 while the exposure-weighted mean reaches €167. The
-    total observed loss of €59.9M is spread very unevenly - a small fraction of high-severity
-    claims accounts for most of it.
+    The portfolio contains **678,013 policies** and **358,499.4 exposure-years**. The target is
+    extremely sparse: **5.02%** of policies have at least one counted claim event, but only
+    **3.68%** have a positive paid loss. That difference is not cosmetic. It explains why the
+    exposure-weighted mean pure premium is **EUR 167.11** while the unweighted median remains
+    **EUR 0.00**, and it reinforces the earlier point that counted claims and positive paid losses
+    are not interchangeable targets in this dataset.
 
     #### Cross-validation performance
-    Tweedie deviance is stable across all five folds (75.1–81.8), confirming the model
-    generalises rather than overfitting. Fold 4's RMSE is an outlier at €33,799 versus
-    €4,472–€9,986 for the other folds - one or more catastrophic claims landed in that
-    validation set, inflating squared error without meaningfully affecting Tweedie deviance,
-    which is more robust to extremes.
+    The XGBoost Tweedie model shows **stable deviance but unstable euro-scale error**, which is what
+    you would expect in a heavy-tailed insurance portfolio. Out-of-fold Tweedie deviance is
+    **79.53**, and four of the five folds sit in a fairly tight band around **76.5-80.7**. The
+    clear exception is fold 4 at **87.00**, which is also where RMSE explodes to **EUR 32,888**
+    while the other folds remain far lower. That pattern says the model is not generally
+    overfitting, but it is still vulnerable to how a few very large losses are distributed across
+    folds. The overall **MAE of EUR 282.67** is the more stable operational error measure here;
+    **RMSE of EUR 16,663** is dominated by the extreme tail.
 
-    MAE of €284 is the operationally meaningful number: on a typical €167 annual premium,
-    the model's point estimate is off by about €284. Much of this irreducible error comes from
-    the binary nature of claim occurrence - no model can predict which 3.68% of policies will
-    file a claim. RMSE at €16,662 is far larger than MAE for the same reason: a handful of
-    six-figure claims dominate squared error. This ratio is a property of the data, not a
-    model failure.
+    Early stopping also varies meaningfully, from **46** to **160** trees with a mean of about
+    **89**. That is another sign that the data-generating process is not equally difficult across
+    folds: some validation splits plateau quickly, while others need materially more boosting rounds
+    because the tail structure is harder to fit.
 
     #### Risk ranking
-    The model correctly orders policies by risk. A Gini coefficient of **0.39** is meaningful
-    discrimination for a single-stage pure-premium model on a dataset where 96% of policies
-    have no claim. The lift chart confirms a clean monotonic ordering: the lowest-risk decile
-    averages €60 in actual loss, while the highest-risk decile averages €697 - a 12× spread
-    the model partially captures.
+    The model has **real but incomplete ranking power**. The exposure-weighted Gini is **0.389**,
+    which is meaningful discrimination for a single-stage pure-premium model on a portfolio where
+    most policies have zero observed loss. The lift table supports that reading: actual pure premium
+    rises from **EUR 67.83** in the lowest predicted-risk decile to **EUR 613.42** in the highest,
+    roughly a **9x** spread in observed risk. So the model is not just learning the mean; it is
+    identifying materially riskier slices of the portfolio.
 
-    #### Portfolio calibration - a significant gap
-    The model predicts €48.1M in total loss against €59.9M observed - a **20% underprediction**.
-    This is not uniform: the middle eight deciles are reasonably calibrated (pred/actual 0.91–1.03),
-    but the top decile has pred/actual = 0.53, meaning the highest-risk group is underpriced
-    by nearly half. Two structural causes:
+    At the same time, the predicted spread is much flatter than the realised spread. The top decile
+    is predicted at **EUR 335.96** but realises **EUR 613.42**, which means the model captures the
+    ordering better than the absolute severity of the tail.
 
-    1. **Tweedie tail shrinkage**: the Tweedie objective minimises expected deviance, which
-       implicitly regularises towards the mean. Extreme claims in training are treated partly
-       as noise, so the fitted surface systematically undershoots the tail.
-    2. **Early stopping at ~77 trees on average** (range 46–148): the model halted very early.
-       With a learning rate of 0.05 and fewer than 100 trees in most folds, the model has
-       limited capacity to fit the high-premium tail. This also explains the instability -
-       fold 4 needed 148 trees before the validation loss plateaued.
+    #### Portfolio calibration
+    Calibration is the clearest weakness. The OOF predictions sum to **EUR 47.6M** against
+    **EUR 59.9M** observed, for a portfolio calibration ratio of **0.795**. In plain terms, the
+    model underpredicts total loss by about **20%**.
 
-    For production pricing, the predictions should be recalibrated to match the portfolio total,
-    or a dedicated severity model should be applied to the top decile.
+    That miss is not uniform. The middle of the portfolio is reasonably calibrated: deciles 4-9 sit
+    mostly near parity, with the sixth decile almost exact at **0.99 pred/actual**. The real
+    failure sits in the top risk bucket, where **pred/actual falls to 0.55**. So the model knows
+    which policies are riskiest, but it still prices the highest-risk slice materially too low. For
+    pricing use, this is more important than the aggregate Gini result.
 
     #### Feature importance - what drives premiums
-    `BonusMalus` dominates both gain (33%) and SHAP (39%), confirming the EDA finding of a 5×
-    pure-premium spread across the scale and establishing it as the single most important
-    feature. `DrivAge` ranks second on both measures, capturing the young-driver spike.
+    The importance rankings are coherent and match the EDA. **`BonusMalus`** dominates both SHAP and
+    gain, which is exactly what you would expect in motor insurance: prior claims history is the
+    strongest single pricing signal in the table. **`DrivAge`**, **`Density`**, and **`VehAge`**
+    form the second tier, again consistent with the earlier exposure-aware plots.
 
-    The most interesting divergence is `VehBrand`: 9th by gain but 3rd by SHAP. This is
-    structurally expected - the target encoder compresses all brand-level claim-rate
-    information into a single float, so XGBoost splits on it infrequently, but each split
-    moves predictions substantially. Gain systematically undervalues target-encoded features.
-
-    `VehAge` shows the reverse: 3rd by gain but 7th by SHAP. It participates in many splits
-    as a fine-grained interaction partner, but each split contributes little to the final
-    prediction. Where the two measures disagree, SHAP is the more trustworthy signal.
-
-    `Area` ranks near the bottom on both measures (8th–9th), consistent with the EDA finding
-    that its geographic signal is largely absorbed by `Density` and `Region`. The two binary
-    sentinel indicators (`DrivAge_is_unknown`, `VehAge_is_unknown`) register near-zero SHAP -
-    the sentinel value 100 is sufficiently rare that it has no portfolio-level effect.
+    The most interesting discrepancy is **`VehBrand`**. It ranks relatively modestly by gain but
+    much higher by SHAP, which is plausible here because target encoding compresses brand-level risk
+    into one numeric feature: the model may not split on it very often, but when it does, the effect
+    on prediction can still be large. By contrast, **`Area`** sits near the bottom in both views,
+    suggesting much of its signal is already absorbed by **`Density`** and **`Region`**. The two
+    sentinel indicators for age=100 are effectively zero in both importance views, which supports the
+    conclusion that these rare coded values do not matter at portfolio level even though keeping the
+    indicators was still the right defensive preprocessing choice.
 
     #### Limitations and next steps
-    - **Tail calibration**: fit an isotonic regression or a multiplicative scalar on top of the
-      raw Tweedie output to correct the 20% portfolio underprediction, especially in decile 10.
-    - **Two-stage model**: a Poisson frequency model plus a Gamma severity model would give
-      actuarial interpretability and finer control over each component. The current single-stage
-      Tweedie blends both, which limits tail fitting.
-    - **More trees / lower learning rate**: reducing `learning_rate` to 0.01 and allowing up to
-      5,000 estimators would let the model find more gradient signal in the tail before early
-      stopping triggers.
-    - **Lump-sum severity**: approximately 40% of claim amounts in the severity dataset are
-      conventional round amounts (€1,128–€1,204). These distort the Tweedie surface; a mixture
-      model treating them explicitly could improve calibration.
-    - **Hyperparameter search**: `tweedie_variance_power`, `max_depth`, and `min_child_weight`
-      were set by judgment. A Bayesian search is likely to reduce Tweedie deviance by several
-      points.
+    - **Calibration**: the main practical issue is underprediction in the top decile, so a post-hoc calibration layer or scaling step is still warranted before using these outputs for pricing.
+    - **Tail robustness**: the extreme-loss tail and the large mass on standardised payout amounts still make the pure-premium target hard to fit with a single-stage learner.
+    - **Hyperparameters**: the current setup is a credible first XGBoost model, not a tuned endpoint. `tweedie_variance_power`, depth, child weight, and the learning-rate / tree-count trade-off still deserve a proper search.
     """)
     return
 
 
 @app.cell
 def _(
-    X,
     cv_results_df,
     fitted_models,
+    gain_importance,
+    has_claim,
+    lift_summary_df,
     mean_absolute_error,
     mean_squared_error,
     mean_tweedie_deviance,
@@ -2077,8 +2199,8 @@ def _(
     np,
     oof_preds,
     pd,
+    shap_importance,
     w,
-    xgb,
     y,
 ):
     # ── Per-fold table ──────────────────────────────────────────────────────────
@@ -2095,7 +2217,7 @@ def _(
     _cum_loss = _cum_loss / _cum_loss[-1]
     _cum_exp  = np.cumsum(w.values[_order])
     _cum_exp  = _cum_exp / _cum_exp[-1]
-    _gini     = 1 - 2 * float(np.trapz(_cum_loss, _cum_exp))
+    _gini     = 1 - 2 * float(np.trapezoid(_cum_loss, _cum_exp))
 
     # ── Portfolio calibration ──────────────────────────────────────────────────
     # A well-calibrated model's predicted total loss ≈ actual total loss.
@@ -2130,7 +2252,8 @@ def _(
     _total_loss = float((y * w).sum())
     print(f"  Policies                  : {_n_policies:,}")
     print(f"  Total exposure (years)    : {_total_exp:,.1f}")
-    print(f"  Claim rate (HasClaim=1)   : {(y > 0).mean():.4f}  ({(y>0).mean()*100:.2f}%)")
+    print(f"  Counted-claim rate        : {has_claim.mean():.4f}  ({has_claim.mean()*100:.2f}%)")
+    print(f"  Positive-loss rate        : {(y > 0).mean():.4f}  ({(y>0).mean()*100:.2f}%)")
     print(f"  Exposure-weighted mean PP : €{_mean_pp:,.2f}")
     print(f"  Unweighted median PP      : €{_median_pp:,.2f}")
     print(f"  Total observed loss       : €{_total_loss:,.0f}")
@@ -2167,39 +2290,22 @@ def _(
     print(f"\n{_sep}")
     print("LIFT BY PREDICTED-RISK DECILE")
     print(_sep)
-    _df_lift = pd.DataFrame({"pred": oof_preds, "actual": y.values, "exp": w.values})
-    _df_lift["decile"] = pd.qcut(_df_lift["pred"], 10, labels=False) + 1
-    _lift_tbl = (
-        _df_lift.groupby("decile")
-        .apply(lambda g: pd.Series({
-            "n_policies":    len(g),
-            "pred_mean_pp":  round((g["pred"] * g["exp"]).sum() / g["exp"].sum(), 2),
-            "actual_mean_pp":round((g["actual"] * g["exp"]).sum() / g["exp"].sum(), 2),
-            "pred/actual":   round((g["pred"] * g["exp"]).sum() / ((g["actual"] * g["exp"]).sum() + 1e-9), 4),
-        }), include_groups=False)
-    )
-    print(_lift_tbl.to_string())
+    _lift_tbl = lift_summary_df.copy()
+    _lift_tbl["pred/actual"] = (
+        _lift_tbl["Predicted PP"] / _lift_tbl["Actual PP"].replace(0, np.nan)
+    ).round(4)
+    print(_lift_tbl.to_string(index=False))
 
     print(f"\n{_sep}")
-    print("SHAP FEATURE IMPORTANCE - mean |SHAP| (last fold, n=5,000)")
+    print("SHAP FEATURE IMPORTANCE - mean |SHAP| (validation sample across folds)")
     print(_sep)
-    _prep_s  = fitted_models[-1].named_steps["prep"]
-    _model_s = fitted_models[-1].named_steps["model"]
-    _fn_s    = [n.split("__", 1)[1] for n in _prep_s.get_feature_names_out()]
-    _Xt_s    = _prep_s.transform(X.iloc[:5000])
-    _dm_s    = xgb.DMatrix(_Xt_s, feature_names=_fn_s)
-    _sr_s    = _model_s.get_booster().predict(_dm_s, pred_contribs=True)
-    _shap_imp = pd.Series(np.abs(_sr_s[:, :-1]).mean(axis=0), index=_fn_s).sort_values(ascending=False)
-    for _fn, _sv in _shap_imp.items():
+    for _fn, _sv in shap_importance.items():
         print(f"  {_fn:<25}: {_sv:.4f}")
 
     print(f"\n{_sep}")
     print("GAIN IMPORTANCE - avg across 5 folds")
     print(_sep)
-    _fn_g    = [n.split("__", 1)[1] for n in fitted_models[-1].named_steps["prep"].get_feature_names_out()]
-    _gain_avg = np.mean([_m.named_steps["model"].feature_importances_ for _m in fitted_models], axis=0)
-    _gain_ser = pd.Series(_gain_avg, index=_fn_g).sort_values(ascending=False)
-    for _fn, _gv in _gain_ser.items():
+    for _fn, _gv in gain_importance.items():
         print(f"  {_fn:<25}: {_gv:.4f}")
 
     mo.vstack([

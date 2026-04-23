@@ -1,45 +1,57 @@
 # fremtpl2-insurance-pricing
 
-Modeling pure premium and claim costs for French motor third-party liability insurance using the freMTPL2 dataset.
+EDA and pure-premium modeling for French motor third-party liability insurance using the `freMTPL2` dataset.
 
 ## Overview
 
-The **freMTPL2** dataset contains policy-level features and claim records from a French motor insurer. The goal is to model the **pure premium** — the expected claim cost per year of exposure — by separately understanding claim frequency and severity.
+This repo analyzes the `freMTPL2` insurance dataset and builds a policy-level
+XGBoost Tweedie model for **pure premium**: expected claim cost per year of exposure.
 
-The three modeling targets are:
+The notebook/script works with the two source tables:
+
+- `freMTPL2freq` - policy features, counted claims, and exposure
+- `freMTPL2sev` - positive booked claim amounts
+
+## Targets
+
+The main policy-level targets are:
 
 | Target | Meaning | Formula |
 |---|---|---|
-| `Frequency` | Claims per year of exposure | `ClaimNb / Exposure` |
-| `Severity` | Average cost per claim | `ClaimAmountTotal / ClaimNb` |
+| `Frequency` | Counted claims per year of exposure | `ClaimNb / Exposure` |
+| `PaidSeverity` | Average euro cost per positive paid claim | `ClaimAmountTotal / ClaimCountFromSev` |
 | `PurePremium` | Expected loss per year | `ClaimAmountTotal / Exposure` |
 
-## Notebook contents
+## Notebook Contents
 
-The main notebook (`fre_mtpl_eda_and_baseline.py`) covers:
+The main notebook/script (`fre_mtpl_eda_and_baseline.py`) covers:
 
 1. Data loading and joining the frequency and severity tables
 2. Data cleaning and sanity checks
-3. Target analysis — zero-inflation, heavy tails, empirical CDFs
-4. Numerical and categorical feature distributions
-5. Exposure-aware target behaviour per feature bin
-6. Feature-to-target relationship ranking
-7. Correlation analysis
-8. XGBoost pure premium baseline model with 5-fold CV, feature importance, and lift chart
+3. Target analysis
+4. Numerical and categorical feature analysis
+5. Exposure-aware feature/target views
+6. Correlation and data limitation checks
+7. XGBoost pure-premium modeling with cross-validation and diagnostics
 
 ## Data
 
-The data is loaded automatically from [OpenML](https://www.openml.org/) on first run and cached locally as CSV files. The two source tables are:
-
-- `freMTPL2freq` — one row per policy (features + claim count + exposure)
-- `freMTPL2sev` — one row per claim (claim amount)
+The data is loaded automatically from [OpenML](https://www.openml.org/) on first run
+and cached locally as CSV files.
 
 ## Dependencies
 
-Managed via the `data_mining_env` conda environment. The notebook also declares inline script dependencies (PEP 723):
+Managed via the `data_mining_env` conda environment. The notebook also declares
+inline script dependencies:
 
-```
-marimo, matplotlib, numpy, pandas, scikit-learn, seaborn
+```text
+marimo
+matplotlib
+numpy
+pandas
+scikit-learn
+seaborn
+xgboost
 ```
 
 ## Running the notebook
