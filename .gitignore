@@ -20,7 +20,6 @@ __marimo__/
 
 # Jupyter
 .ipynb_checkpoints/
-*.ipynb
 
 # OS
 .DS_Store
